@@ -1,3 +1,7 @@
-module Lib {
-    // Public API specification for rattle-noise (Noise Protocol Framework Rev 34).
-}
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Contract specification predicate for `rattle-noise`.
+abbrev pub valid_rattle_noise_bound : ℕ → ℕ → Bool
+valid_rattle_noise_bound used limit = leb used limit
