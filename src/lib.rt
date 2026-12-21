@@ -1,0 +1,837 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-noise`: Sans-I/O Noise Protocol Framework Revision 34 (`Noise_NN`, `Noise_XX`,
+//! `Noise_IK` over `25519_ChaChaPoly_SHA256`) handshake state machine and AEAD transport session.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_crypto::chacha20poly1305::{open, seal};
+use rattle_crypto::hmac::{HmacSha256, hmac_sha256};
+use rattle_crypto::sha256::{Sha256, sha256};
+use rattle_crypto::x25519::{x25519, x25519_public_key};
+use std::vec::Vec;
+
+pub const DHLEN: usize = 32;
+pub const HASHLEN: usize = 32;
+pub const TAGLEN: usize = 16;
+pub const MAX_NOISE_MESSAGE_LEN: usize = 65_535;
+const REKEY_NONCE: u64 = u64::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoiseError {
+    MissingLocalStaticKey,
+    MissingRemoteStaticKey,
+    MissingEphemeralKey,
+    WrongTurnOrder,
+    HandshakeAlreadyComplete,
+    HandshakeNotComplete,
+    MessageTooLarge,
+    TruncatedMessage,
+    DecryptionFailed,
+    NonceExhausted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keypair25519 {
+    pub private: [u8; 32],
+    pub public: [u8; 32],
+}
+
+impl Keypair25519 {
+    pub fn from_private(private: [u8; 32]) -> Keypair25519 {
+        let public = x25519_public_key(&private);
+        Keypair25519 { private, public }
+    }
+}
+
+fn noise_nonce(n: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[4..12].copy_from_slice(&n.to_le_bytes());
+    nonce
+}
+
+fn noise_hkdf2(chaining_key: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let temp_key = hmac_sha256(chaining_key, ikm);
+    let out1 = hmac_sha256(&temp_key, &[0x01]);
+    let mut mac2 = HmacSha256::new(&temp_key);
+    mac2.update(&out1);
+    mac2.update(&[0x02]);
+    let out2 = mac2.finalize();
+    (out1, out2)
+}
+
+fn noise_hkdf3(chaining_key: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let temp_key = hmac_sha256(chaining_key, ikm);
+    let out1 = hmac_sha256(&temp_key, &[0x01]);
+    let mut mac2 = HmacSha256::new(&temp_key);
+    mac2.update(&out1);
+    mac2.update(&[0x02]);
+    let out2 = mac2.finalize();
+    let mut mac3 = HmacSha256::new(&temp_key);
+    mac3.update(&out2);
+    mac3.update(&[0x03]);
+    let out3 = mac3.finalize();
+    (out1, out2, out3)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Noise Rev 34 §5.1 CipherState
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct CipherState {
+    k: Option<[u8; 32]>,
+    n: u64,
+}
+
+impl CipherState {
+    pub fn empty() -> CipherState {
+        CipherState { k: None, n: 0 }
+    }
+
+    pub fn initialize_key(&mut self, key: Option<[u8; 32]>) {
+        self.k = key;
+        self.n = 0;
+    }
+
+    pub fn has_key(&self) -> bool {
+        self.k.is_some()
+    }
+
+    pub fn nonce(&self) -> u64 {
+        self.n
+    }
+
+    pub fn set_nonce(&mut self, nonce: u64) {
+        self.n = nonce;
+    }
+
+    pub fn encrypt_with_ad(&mut self, ad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, NoiseError> {
+        let Some(key) = self.k else {
+            if plaintext.len() > MAX_NOISE_MESSAGE_LEN {
+                return Err(NoiseError::MessageTooLarge);
+            }
+            return Ok(plaintext.to_vec());
+        };
+        if self.n == REKEY_NONCE {
+            return Err(NoiseError::NonceExhausted);
+        }
+        if plaintext.len() + TAGLEN > MAX_NOISE_MESSAGE_LEN {
+            return Err(NoiseError::MessageTooLarge);
+        }
+        let nonce = noise_nonce(self.n);
+        let (mut ct, tag) = seal(&key, &nonce, ad, plaintext);
+        self.n += 1;
+        ct.extend_from_slice(&tag);
+        Ok(ct)
+    }
+
+    pub fn decrypt_with_ad(&mut self, ad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, NoiseError> {
+        let Some(key) = self.k else {
+            if ciphertext.len() > MAX_NOISE_MESSAGE_LEN {
+                return Err(NoiseError::MessageTooLarge);
+            }
+            return Ok(ciphertext.to_vec());
+        };
+        if self.n == REKEY_NONCE {
+            return Err(NoiseError::NonceExhausted);
+        }
+        if ciphertext.len() < TAGLEN {
+            return Err(NoiseError::TruncatedMessage);
+        }
+        if ciphertext.len() > MAX_NOISE_MESSAGE_LEN {
+            return Err(NoiseError::MessageTooLarge);
+        }
+        let split_at = ciphertext.len() - TAGLEN;
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&ciphertext[split_at..]);
+        let nonce = noise_nonce(self.n);
+        let pt = open(&key, &nonce, ad, &ciphertext[..split_at], &tag)
+            .map_err(|_| NoiseError::DecryptionFailed)?;
+        self.n += 1;
+        Ok(pt)
+    }
+
+    /// Noise Rev 34 §4.2 & §11.3 `Rekey(k)`: `ENCRYPT(k, maxnonce, zerolen, zeros_32)[0..32]`.
+    pub fn rekey(&mut self) -> Result<(), NoiseError> {
+        let Some(key) = self.k else {
+            return Err(NoiseError::HandshakeNotComplete);
+        };
+        let nonce = noise_nonce(REKEY_NONCE);
+        let (ct, tag) = seal(&key, &nonce, b"", &[0u8; 32]);
+        let mut next_key = [0u8; 32];
+        next_key.copy_from_slice(&ct[..32]);
+        let _ = tag;
+        self.k = Some(next_key);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Noise Rev 34 §5.2 SymmetricState
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct SymmetricState {
+    cipher: CipherState,
+    ck: [u8; 32],
+    h: [u8; 32],
+}
+
+impl SymmetricState {
+    pub fn initialize_symmetric(protocol_name: &[u8]) -> SymmetricState {
+        let h = if protocol_name.len() <= HASHLEN {
+            let mut padded = [0u8; HASHLEN];
+            padded[..protocol_name.len()].copy_from_slice(protocol_name);
+            padded
+        } else {
+            sha256(protocol_name)
+        };
+        SymmetricState {
+            cipher: CipherState::empty(),
+            ck: h,
+            h,
+        }
+    }
+
+    pub fn mix_key(&mut self, input_key_material: &[u8]) {
+        let (ck, temp_k) = noise_hkdf2(&self.ck, input_key_material);
+        self.ck = ck;
+        self.cipher.initialize_key(Some(temp_k));
+    }
+
+    pub fn mix_hash(&mut self, data: &[u8]) {
+        let mut hasher = Sha256::new();
+        hasher.update(&self.h);
+        hasher.update(data);
+        self.h = hasher.finalize();
+    }
+
+    pub fn mix_key_and_hash(&mut self, input_key_material: &[u8]) {
+        let (ck, temp_h, temp_k) = noise_hkdf3(&self.ck, input_key_material);
+        self.ck = ck;
+        self.mix_hash(&temp_h);
+        self.cipher.initialize_key(Some(temp_k));
+    }
+
+    pub fn handshake_hash(&self) -> [u8; 32] {
+        self.h
+    }
+
+    pub fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, NoiseError> {
+        let ct = self.cipher.encrypt_with_ad(&self.h, plaintext)?;
+        self.mix_hash(&ct);
+        Ok(ct)
+    }
+
+    pub fn decrypt_and_hash(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, NoiseError> {
+        let pt = self.cipher.decrypt_with_ad(&self.h, ciphertext)?;
+        self.mix_hash(ciphertext);
+        Ok(pt)
+    }
+
+    pub fn split(self) -> (CipherState, CipherState, [u8; 32]) {
+        let (temp_k1, temp_k2) = noise_hkdf2(&self.ck, &[]);
+        let mut c1 = CipherState::empty();
+        let mut c2 = CipherState::empty();
+        c1.initialize_key(Some(temp_k1));
+        c2.initialize_key(Some(temp_k2));
+        (c1, c2, self.h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Noise Rev 34 §5.3 & §7 HandshakeState (`NN`, `XX`, `IK`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakePattern {
+    /// `Noise_NN_25519_ChaChaPoly_SHA256` (`-> e`, `<- e, ee`)
+    NN,
+    /// `Noise_XX_25519_ChaChaPoly_SHA256` (`-> e`, `<- e, ee, s, es`, `-> s, se`)
+    XX,
+    /// `Noise_IK_25519_ChaChaPoly_SHA256` (`<- s`, `-> e, es, s, ss`, `<- e, ee, se`)
+    IK,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Token {
+    E,
+    S,
+    EE,
+    ES,
+    SE,
+    SS,
+}
+
+impl HandshakePattern {
+    pub fn protocol_name(&self) -> &'static [u8] {
+        match self {
+            HandshakePattern::NN => b"Noise_NN_25519_ChaChaPoly_SHA256",
+            HandshakePattern::XX => b"Noise_XX_25519_ChaChaPoly_SHA256",
+            HandshakePattern::IK => b"Noise_IK_25519_ChaChaPoly_SHA256",
+        }
+    }
+
+    fn message_patterns(&self) -> &'static [&'static [Token]] {
+        match self {
+            HandshakePattern::NN => &[&[Token::E], &[Token::E, Token::EE]],
+            HandshakePattern::XX => &[
+                &[Token::E],
+                &[Token::E, Token::EE, Token::S, Token::ES],
+                &[Token::S, Token::SE],
+            ],
+            HandshakePattern::IK => &[
+                &[Token::E, Token::ES, Token::S, Token::SS],
+                &[Token::E, Token::EE, Token::SE],
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HandshakeState {
+    symmetric: SymmetricState,
+    pattern: HandshakePattern,
+    initiator: bool,
+    local_static: Option<Keypair25519>,
+    local_ephemeral: Option<Keypair25519>,
+    remote_static: Option<[u8; 32]>,
+    remote_ephemeral: Option<[u8; 32]>,
+    msg_index: usize,
+}
+
+impl HandshakeState {
+    pub fn new(
+        pattern: HandshakePattern,
+        initiator: bool,
+        prologue: &[u8],
+        local_static: Option<Keypair25519>,
+        remote_static: Option<[u8; 32]>,
+    ) -> Result<HandshakeState, NoiseError> {
+        match pattern {
+            HandshakePattern::NN => {}
+            HandshakePattern::XX => {
+                if local_static.is_none() {
+                    return Err(NoiseError::MissingLocalStaticKey);
+                }
+            }
+            HandshakePattern::IK => {
+                if local_static.is_none() {
+                    return Err(NoiseError::MissingLocalStaticKey);
+                }
+                if initiator && remote_static.is_none() {
+                    return Err(NoiseError::MissingRemoteStaticKey);
+                }
+            }
+        }
+
+        let mut symmetric = SymmetricState::initialize_symmetric(pattern.protocol_name());
+        symmetric.mix_hash(prologue);
+
+        // Pre-message processing (`IK` has responder static key `<- s` pre-message)
+        if pattern == HandshakePattern::IK {
+            let resp_s = if initiator {
+                remote_static.ok_or(NoiseError::MissingRemoteStaticKey)?
+            } else {
+                local_static
+                    .ok_or(NoiseError::MissingLocalStaticKey)?
+                    .public
+            };
+            symmetric.mix_hash(&resp_s);
+        }
+
+        Ok(HandshakeState {
+            symmetric,
+            pattern,
+            initiator,
+            local_static,
+            local_ephemeral: None,
+            remote_static,
+            remote_ephemeral: None,
+            msg_index: 0,
+        })
+    }
+
+    pub fn is_handshake_complete(&self) -> bool {
+        self.msg_index >= self.pattern.message_patterns().len()
+    }
+
+    pub fn is_my_turn(&self) -> bool {
+        if self.is_handshake_complete() {
+            return false;
+        }
+        let initiator_sends = self.msg_index % 2 == 0;
+        self.initiator == initiator_sends
+    }
+
+    pub fn remote_static_public_key(&self) -> Option<[u8; 32]> {
+        self.remote_static
+    }
+
+    pub fn handshake_hash(&self) -> [u8; 32] {
+        self.symmetric.handshake_hash()
+    }
+
+    /// Sets a deterministic or RNG-generated local ephemeral keypair for the upcoming `e` token.
+    pub fn set_ephemeral_keypair(&mut self, ephemeral: Keypair25519) {
+        self.local_ephemeral = Some(ephemeral);
+    }
+
+    pub fn write_message(
+        &mut self,
+        payload: &[u8],
+        ephemeral_override: Option<Keypair25519>,
+    ) -> Result<Vec<u8>, NoiseError> {
+        if self.is_handshake_complete() {
+            return Err(NoiseError::HandshakeAlreadyComplete);
+        }
+        if !self.is_my_turn() {
+            return Err(NoiseError::WrongTurnOrder);
+        }
+        if let Some(eph) = ephemeral_override {
+            self.local_ephemeral = Some(eph);
+        }
+
+        let tokens = self.pattern.message_patterns()[self.msg_index];
+        let mut out = Vec::with_capacity(96 + payload.len());
+
+        for &tok in tokens {
+            match tok {
+                Token::E => {
+                    let eph = self
+                        .local_ephemeral
+                        .ok_or(NoiseError::MissingEphemeralKey)?;
+                    out.extend_from_slice(&eph.public);
+                    self.symmetric.mix_hash(&eph.public);
+                }
+                Token::S => {
+                    let s = self
+                        .local_static
+                        .ok_or(NoiseError::MissingLocalStaticKey)?;
+                    let enc_s = self.symmetric.encrypt_and_hash(&s.public)?;
+                    out.extend_from_slice(&enc_s);
+                }
+                Token::EE => {
+                    let e = self
+                        .local_ephemeral
+                        .ok_or(NoiseError::MissingEphemeralKey)?;
+                    let re = self
+                        .remote_ephemeral
+                        .ok_or(NoiseError::MissingEphemeralKey)?;
+                    let dh = x25519(&e.private, &re);
+                    self.symmetric.mix_key(&dh);
+                }
+                Token::ES => {
+                    let dh = if self.initiator {
+                        let e = self
+                            .local_ephemeral
+                            .ok_or(NoiseError::MissingEphemeralKey)?;
+                        let rs = self
+                            .remote_static
+                            .ok_or(NoiseError::MissingRemoteStaticKey)?;
+                        x25519(&e.private, &rs)
+                    } else {
+                        let s = self
+                            .local_static
+                            .ok_or(NoiseError::MissingLocalStaticKey)?;
+                        let re = self
+                            .remote_ephemeral
+                            .ok_or(NoiseError::MissingEphemeralKey)?;
+                        x25519(&s.private, &re)
+                    };
+                    self.symmetric.mix_key(&dh);
+                }
+                Token::SE => {
+                    let dh = if self.initiator {
+                        let s = self
+                            .local_static
+                            .ok_or(NoiseError::MissingLocalStaticKey)?;
+                        let re = self
+                            .remote_ephemeral
+                            .ok_or(NoiseError::MissingEphemeralKey)?;
+                        x25519(&s.private, &re)
+                    } else {
+                        let e = self
+                            .local_ephemeral
+                            .ok_or(NoiseError::MissingEphemeralKey)?;
+                        let rs = self
+                            .remote_static
+                            .ok_or(NoiseError::MissingRemoteStaticKey)?;
+                        x25519(&e.private, &rs)
+                    };
+                    self.symmetric.mix_key(&dh);
+                }
+                Token::SS => {
+                    let s = self
+                        .local_static
+                        .ok_or(NoiseError::MissingLocalStaticKey)?;
+                    let rs = self
+                        .remote_static
+                        .ok_or(NoiseError::MissingRemoteStaticKey)?;
+                    let dh = x25519(&s.private, &rs);
+                    self.symmetric.mix_key(&dh);
+                }
+            }
+        }
+
+        let enc_payload = self.symmetric.encrypt_and_hash(payload)?;
+        out.extend_from_slice(&enc_payload);
+        if out.len() > MAX_NOISE_MESSAGE_LEN {
+            return Err(NoiseError::MessageTooLarge);
+        }
+        self.msg_index += 1;
+        Ok(out)
+    }
+
+    pub fn read_message(&mut self, message: &[u8]) -> Result<Vec<u8>, NoiseError> {
+        if self.is_handshake_complete() {
+            return Err(NoiseError::HandshakeAlreadyComplete);
+        }
+        if self.is_my_turn() {
+            return Err(NoiseError::WrongTurnOrder);
+        }
+        if message.len() > MAX_NOISE_MESSAGE_LEN {
+            return Err(NoiseError::MessageTooLarge);
+        }
+
+        let tokens = self.pattern.message_patterns()[self.msg_index];
+        let mut pos = 0usize;
+
+        for &tok in tokens {
+            match tok {
+                Token::E => {
+                    if pos + DHLEN > message.len() {
+                        return Err(NoiseError::TruncatedMessage);
+                    }
+                    let mut re = [0u8; 32];
+                    re.copy_from_slice(&message[pos..pos + DHLEN]);
+                    pos += DHLEN;
+                    self.remote_ephemeral = Some(re);
+                    self.symmetric.mix_hash(&re);
+                }
+                Token::S => {
+                    let s_wire_len = if self.symmetric.cipher.has_key() {
+                        DHLEN + TAGLEN
+                    } else {
+                        DHLEN
+                    };
+                    if pos + s_wire_len > message.len() {
+                        return Err(NoiseError::TruncatedMessage);
+                    }
+                    let dec = self
+                        .symmetric
+                        .decrypt_and_hash(&message[pos..pos + s_wire_len])?;
+                    pos += s_wire_len;
+                    let mut rs = [0u8; 32];
+                    rs.copy_from_slice(&dec);
+                    self.remote_static = Some(rs);
+                }
+                Token::EE => {
+                    let e = self
+                        .local_ephemeral
+                        .ok_or(NoiseError::MissingEphemeralKey)?;
+                    let re = self
+                        .remote_ephemeral
+                        .ok_or(NoiseError::MissingEphemeralKey)?;
+                    let dh = x25519(&e.private, &re);
+                    self.symmetric.mix_key(&dh);
+                }
+                Token::ES => {
+                    let dh = if self.initiator {
+                        let e = self
+                            .local_ephemeral
+                            .ok_or(NoiseError::MissingEphemeralKey)?;
+                        let rs = self
+                            .remote_static
+                            .ok_or(NoiseError::MissingRemoteStaticKey)?;
+                        x25519(&e.private, &rs)
+                    } else {
+                        let s = self
+                            .local_static
+                            .ok_or(NoiseError::MissingLocalStaticKey)?;
+                        let re = self
+                            .remote_ephemeral
+                            .ok_or(NoiseError::MissingEphemeralKey)?;
+                        x25519(&s.private, &re)
+                    };
+                    self.symmetric.mix_key(&dh);
+                }
+                Token::SE => {
+                    let dh = if self.initiator {
+                        let s = self
+                            .local_static
+                            .ok_or(NoiseError::MissingLocalStaticKey)?;
+                        let re = self
+                            .remote_ephemeral
+                            .ok_or(NoiseError::MissingEphemeralKey)?;
+                        x25519(&s.private, &re)
+                    } else {
+                        let e = self
+                            .local_ephemeral
+                            .ok_or(NoiseError::MissingEphemeralKey)?;
+                        let rs = self
+                            .remote_static
+                            .ok_or(NoiseError::MissingRemoteStaticKey)?;
+                        x25519(&e.private, &rs)
+                    };
+                    self.symmetric.mix_key(&dh);
+                }
+                Token::SS => {
+                    let s = self
+                        .local_static
+                        .ok_or(NoiseError::MissingLocalStaticKey)?;
+                    let rs = self
+                        .remote_static
+                        .ok_or(NoiseError::MissingRemoteStaticKey)?;
+                    let dh = x25519(&s.private, &rs);
+                    self.symmetric.mix_key(&dh);
+                }
+            }
+        }
+
+        let payload = self.symmetric.decrypt_and_hash(&message[pos..])?;
+        self.msg_index += 1;
+        Ok(payload)
+    }
+
+    pub fn into_transport(self) -> Result<TransportSession, NoiseError> {
+        if !self.is_handshake_complete() {
+            return Err(NoiseError::HandshakeNotComplete);
+        }
+        let remote_static = self.remote_static;
+        let initiator = self.initiator;
+        let (c1, c2, handshake_hash) = self.symmetric.split();
+        let (send, recv) = if initiator { (c1, c2) } else { (c2, c1) };
+        Ok(TransportSession {
+            send,
+            recv,
+            handshake_hash,
+            remote_static,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Bidirectional AEAD TransportSession & 2-Byte Length-Prefixed Framing
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct TransportSession {
+    send: CipherState,
+    recv: CipherState,
+    handshake_hash: [u8; 32],
+    remote_static: Option<[u8; 32]>,
+}
+
+impl TransportSession {
+    pub fn handshake_hash(&self) -> [u8; 32] {
+        self.handshake_hash
+    }
+
+    pub fn remote_static_public_key(&self) -> Option<[u8; 32]> {
+        self.remote_static
+    }
+
+    pub fn write_transport_message(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, NoiseError> {
+        self.send.encrypt_with_ad(b"", plaintext)
+    }
+
+    pub fn read_transport_message(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, NoiseError> {
+        self.recv.decrypt_with_ad(b"", ciphertext)
+    }
+
+    /// Encodes a 2-byte big-endian length-prefixed Noise transport packet (`[u16 len][ciphertext||tag]`).
+    pub fn write_framed_packet(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, NoiseError> {
+        let ct = self.write_transport_message(plaintext)?;
+        let len = ct.len() as u16;
+        let mut framed = Vec::with_capacity(2 + ct.len());
+        framed.extend_from_slice(&len.to_be_bytes());
+        framed.extend_from_slice(&ct);
+        Ok(framed)
+    }
+
+    /// Decodes a 2-byte big-endian length-prefixed Noise transport packet.
+    pub fn read_framed_packet(&mut self, packet: &[u8]) -> Result<(Vec<u8>, usize), NoiseError> {
+        if packet.len() < 2 {
+            return Err(NoiseError::TruncatedMessage);
+        }
+        let len = u16::from_be_bytes([packet[0], packet[1]]) as usize;
+        if packet.len() < 2 + len {
+            return Err(NoiseError::TruncatedMessage);
+        }
+        let pt = self.read_transport_message(&packet[2..2 + len])?;
+        Ok((pt, 2 + len))
+    }
+
+    pub fn rekey_send(&mut self) -> Result<(), NoiseError> {
+        self.send.rekey()
+    }
+
+    pub fn rekey_recv(&mut self) -> Result<(), NoiseError> {
+        self.recv.rekey()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rattle_crypto::encoding::{decode_hex, encode_hex};
+
+    #[test]
+    fn cacophony_noise_nn_25519_chachapoly_sha256_vector_and_transport() {
+        let init_e = Keypair25519::from_private(
+            decode_hex("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        let resp_e = Keypair25519::from_private(
+            decode_hex("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        let prologue = decode_hex("4a6f686e2047616c74").unwrap(); // "John Galt"
+
+        let mut initiator =
+            HandshakeState::new(HandshakePattern::NN, true, &prologue, None, None).unwrap();
+        let mut responder =
+            HandshakeState::new(HandshakePattern::NN, false, &prologue, None, None).unwrap();
+
+        let p1 = decode_hex("4c756477696720766f6e204d69736573").unwrap(); // "Ludwig von Mises"
+        let m1 = initiator.write_message(&p1, Some(init_e)).unwrap();
+        assert_eq!(
+            encode_hex(&m1),
+            "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"
+        );
+        assert_eq!(responder.read_message(&m1).unwrap(), p1);
+
+        let p2 = decode_hex("4d757272617920526f746862617264").unwrap(); // "Murray Rothbard"
+        let m2 = responder.write_message(&p2, Some(resp_e)).unwrap();
+        assert_eq!(
+            encode_hex(&m2),
+            "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843a0ff96bdf86b579ef7dbf94e812a7470b903c20a85a87e3a1fe863264ae547"
+        );
+        assert_eq!(initiator.read_message(&m2).unwrap(), p2);
+
+        let mut t_init = initiator.into_transport().unwrap();
+        let mut t_resp = responder.into_transport().unwrap();
+        assert_eq!(t_init.handshake_hash(), t_resp.handshake_hash());
+        assert_eq!(
+            encode_hex(&t_init.handshake_hash()),
+            "9223fec1b892ec9d0dc2fb3bbeb261f170d1ea679f9c44ccf34aa131b4f5d97e"
+        );
+
+        // Cacophony transport message 1 (initiator -> responder): "F. A. Hayek"
+        let p3 = decode_hex("462e20412e20486179656b").unwrap();
+        let m3 = t_init.write_transport_message(&p3).unwrap();
+        assert_eq!(
+            encode_hex(&m3),
+            "eb1a3e3d80c1792b1bb9cb0e1382f8d8322bfb1ca7c4c8517bb686"
+        );
+        assert_eq!(t_resp.read_transport_message(&m3).unwrap(), p3);
+
+        // Cacophony transport message 2 (responder -> initiator): "Carl Menger"
+        let p4 = decode_hex("4361726c204d656e676572").unwrap();
+        let m4 = t_resp.write_transport_message(&p4).unwrap();
+        assert_eq!(
+            encode_hex(&m4),
+            "c781b198d2a974eb1da2c7d518c000cf6396de87ca540963c03713"
+        );
+        assert_eq!(t_init.read_transport_message(&m4).unwrap(), p4);
+    }
+
+    #[test]
+    fn noise_xx_and_ik_mutual_auth_rekey_and_tamper_rejection() {
+        let init_s = Keypair25519::from_private([0x11u8; 32]);
+        let resp_s = Keypair25519::from_private([0x22u8; 32]);
+        let init_e = Keypair25519::from_private([0x33u8; 32]);
+        let resp_e = Keypair25519::from_private([0x44u8; 32]);
+
+        // 1. Noise_XX_25519_ChaChaPoly_SHA256
+        let mut xx_i = HandshakeState::new(
+            HandshakePattern::XX,
+            true,
+            b"connector-v1",
+            Some(init_s),
+            None,
+        )
+        .unwrap();
+        let mut xx_r = HandshakeState::new(
+            HandshakePattern::XX,
+            false,
+            b"connector-v1",
+            Some(resp_s),
+            None,
+        )
+        .unwrap();
+
+        let m1 = xx_i.write_message(b"hello", Some(init_e)).unwrap();
+        assert_eq!(xx_r.read_message(&m1).unwrap(), b"hello");
+
+        let m2 = xx_r.write_message(b"server-cert", Some(resp_e)).unwrap();
+        assert_eq!(xx_i.read_message(&m2).unwrap(), b"server-cert");
+        assert_eq!(xx_i.remote_static_public_key(), Some(resp_s.public));
+
+        let m3 = xx_i.write_message(b"client-auth", None).unwrap();
+        assert_eq!(xx_r.read_message(&m3).unwrap(), b"client-auth");
+        assert_eq!(xx_r.remote_static_public_key(), Some(init_s.public));
+
+        let mut ti = xx_i.into_transport().unwrap();
+        let mut tr = xx_r.into_transport().unwrap();
+        assert_eq!(ti.handshake_hash(), tr.handshake_hash());
+
+        let framed = ti.write_framed_packet(b"execute-request-42").unwrap();
+        let (pt, consumed) = tr.read_framed_packet(&framed).unwrap();
+        assert_eq!(consumed, framed.len());
+        assert_eq!(pt, b"execute-request-42");
+
+        // Rekey both sides in lockstep and verify post-rekey transport
+        ti.rekey_send().unwrap();
+        tr.rekey_recv().unwrap();
+        let post_rekey = ti.write_transport_message(b"after-rekey").unwrap();
+        assert_eq!(
+            tr.read_transport_message(&post_rekey).unwrap(),
+            b"after-rekey"
+        );
+
+        // Tampered ciphertext MUST be rejected without advancing receiver nonce
+        let mut bad = ti.write_transport_message(b"authentic").unwrap();
+        bad[0] ^= 0x80;
+        assert_eq!(
+            tr.read_transport_message(&bad),
+            Err(NoiseError::DecryptionFailed)
+        );
+
+        // 2. Noise_IK_25519_ChaChaPoly_SHA256 (1-RTT known responder static key)
+        let mut ik_i = HandshakeState::new(
+            HandshakePattern::IK,
+            true,
+            b"ik-v1",
+            Some(init_s),
+            Some(resp_s.public),
+        )
+        .unwrap();
+        let mut ik_r =
+            HandshakeState::new(HandshakePattern::IK, false, b"ik-v1", Some(resp_s), None).unwrap();
+
+        let ik1 = ik_i
+            .write_message(b"0rtt-payload", Some(Keypair25519::from_private([0x55; 32])))
+            .unwrap();
+        assert_eq!(ik_r.read_message(&ik1).unwrap(), b"0rtt-payload");
+        assert_eq!(ik_r.remote_static_public_key(), Some(init_s.public));
+
+        let ik2 = ik_r
+            .write_message(b"ik-ack", Some(Keypair25519::from_private([0x66; 32])))
+            .unwrap();
+        assert_eq!(ik_i.read_message(&ik2).unwrap(), b"ik-ack");
+
+        let mut ik_ti = ik_i.into_transport().unwrap();
+        let mut ik_tr = ik_r.into_transport().unwrap();
+        assert_eq!(ik_ti.handshake_hash(), ik_tr.handshake_hash());
+        let reply = ik_tr.write_transport_message(b"pong").unwrap();
+        assert_eq!(ik_ti.read_transport_message(&reply).unwrap(), b"pong");
+    }
+}

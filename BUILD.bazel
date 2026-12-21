@@ -1,0 +1,21 @@
+load("@rules_rattle//rattle:defs.bzl", "rattle_library", "rattle_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "rattle_noise",
+    srcs = ["src/lib.rt"],
+    spec = "specs/Lib.antt",
+    deps = [
+        "@rattle_crypto//:rattle_crypto",
+    ],
+)
+
+rattle_test(
+    name = "rattle_noise_test",
+    srcs = ["src/lib.rt"],
+    spec = "specs/Lib.antt",
+    deps = [
+        "@rattle_crypto//:rattle_crypto",
+    ],
+)
